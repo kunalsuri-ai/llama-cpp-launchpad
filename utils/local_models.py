@@ -11,6 +11,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+import gguf
+
 SHARD = re.compile(r"^(?P<stem>.+)-(?P<n>\d{5})-of-(?P<total>\d{5})\.gguf$", re.I)
 NOT_HERE = "That file is not in the models folder (reload the page)."
 
@@ -42,14 +44,37 @@ def _mtime(path: Path) -> float:
         return 0.0
 
 
+_NEEDS: dict = {}                                            # (path, size, mtime) -> bytes the file must hold
+
+
+def _need(path: Path) -> int:
+    """How long this .gguf file must be, from its tensor table; 0 when the header cannot say (never a guess).
+    Remembered while the file is unchanged: the header includes the vocabulary, a few megabytes to read past."""
+    try:
+        st = path.stat()
+    except OSError:
+        return 0
+    key = (str(path), st.st_size, st.st_mtime_ns)
+    if key not in _NEEDS:
+        _NEEDS[key] = gguf.describe(path).get("need_bytes", 0)
+    return _NEEDS[key]
+
+
+def _cut_short(d: Path, files: list) -> int:
+    """The bytes a model needs when any of its files ends before its last tensor does, else 0."""
+    needs = [(_need(d / f), _size(d / f)) for f in files]
+    return sum(max(n, s) for n, s in needs) if any(s < n for n, s in needs) else 0
+
+
 def is_projector(name: str) -> bool:
     """A vision projector (mmproj) file: llama.cpp loads it next to a model, it is not a model itself."""
     return "mmproj" in name.lower()
 
 
 def scan(models_dir) -> list:
-    """Everything in the folder that is part of a model -> [{id, kind, files, size, repo, modified}], largest first.
-    kind: model | incomplete (a split model with parts missing) | projector | partial (an unfinished download)."""
+    """Everything in the folder that is part of a model -> [{id, kind, files, size, need, repo, modified}], largest
+    first. kind: model | incomplete (a split model with parts missing, or a file that ends before its last tensor:
+    need is then the size it should have) | projector | partial (an unfinished download)."""
     d = Path(models_dir)
     try:
         names = sorted(p.name for p in d.iterdir() if p.is_file() or p.is_symlink())
@@ -77,6 +102,10 @@ def scan(models_dir) -> list:
         out.append({"id": parts[0], "kind": "model" if complete else "incomplete", "files": parts,
                     "size": sum(_size(d / p) for p in parts), "repo": _source(d / parts[0]),
                     "modified": max(_mtime(d / p) for p in parts)})
+    for e in out:                                           # a file cut short cannot load, whatever its name says
+        e["need"] = _cut_short(d, e["files"]) if e["kind"] == "model" else 0
+        if e["need"]:
+            e["kind"] = "incomplete"
     for e in out:                                           # each model's own records go with it
         extra = [f + ".source" for f in e["files"] if f + ".source" in have]
         extra += [f + ".part" for f in e["files"] if f + ".part" in have and e["kind"] != "partial"]

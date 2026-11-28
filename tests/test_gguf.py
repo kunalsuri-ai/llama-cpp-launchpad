@@ -4,6 +4,7 @@ The fixtures (tests/fixtures/*-shape.gguf) were written by llama.cpp's own `gguf
 (tests/fixtures/make_gguf_fixtures.py), so the reader is checked against the reference writer, not against itself.
 """
 import io
+import shutil
 import struct
 import sys
 import tempfile
@@ -192,6 +193,70 @@ class TestMemory(unittest.TestCase):
         self.assertEqual(gguf.estimate(s, 0, 10)["bound"], "at_least", "the recurrent state is not counted")
 
 
+F32, Q6_K, UNKNOWN_TYPE = 0, 14, 999
+
+
+def gguf_with_tensors(tensors, data_len, alignment=None) -> bytes:
+    """A GGUF v3 file with real tensor entries: tensors = [(name, dims, ggml type, offset)], then data_len bytes of
+    tensor data after the header (padded to the alignment, as the spec requires)."""
+    s = lambda text: struct.pack("<Q", len(text.encode())) + text.encode()   # noqa: E731
+    kv = [s("general.architecture") + struct.pack("<I", 8) + s("llama")]
+    if alignment:
+        kv.append(s("general.alignment") + struct.pack("<II", 4, alignment))
+    out = b"GGUF" + struct.pack("<IQQ", 3, len(tensors), len(kv)) + b"".join(kv)
+    for name, dims, ttype, offset in tensors:
+        out += s(name) + struct.pack("<I", len(dims)) + b"".join(struct.pack("<Q", n) for n in dims)
+        out += struct.pack("<IQ", ttype, offset)
+    align = alignment or 32
+    out += b"\0" * (-len(out) % align)
+    return out + b"\1" * data_len
+
+
+class TestComplete(unittest.TestCase):
+    """A model file cut short (an interrupted download copied in by hand, a full disk) must not look like a model:
+    llama-server cannot load it. The tensor table in the header says where the last tensor ends."""
+
+    def write(self, data: bytes) -> Path:
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        p = Path(d, "m.gguf")
+        p.write_bytes(data)
+        return p
+
+    def test_a_whole_file_is_complete(self):
+        data = gguf_with_tensors([("a", [8], F32, 0), ("b", [4, 2], F32, 32)], 64)
+        d = gguf.describe(self.write(data))
+        self.assertEqual(d["need_bytes"], len(data))
+        self.assertNotIn("incomplete", d)
+
+    def test_a_file_cut_short_says_how_much_is_there_and_how_much_is_needed(self):
+        data = gguf_with_tensors([("a", [8], F32, 0), ("b", [4, 2], F32, 32)], 64)
+        d = gguf.describe(self.write(data[:-1]))
+        self.assertEqual(d["incomplete"], {"have": len(data) - 1, "need": len(data)})
+
+    def test_quantized_tensors_are_sized_by_their_blocks(self):
+        data = gguf_with_tensors([("q", [256, 2], Q6_K, 0)], 2 * 210)          # Q6_K: 210 bytes per 256 values
+        self.assertNotIn("incomplete", gguf.describe(self.write(data)))
+        self.assertIn("incomplete", gguf.describe(self.write(data[:-1])))
+
+    def test_the_alignment_in_the_header_is_used(self):
+        data = gguf_with_tensors([("a", [8], F32, 0)], 32, alignment=64)
+        self.assertEqual(len(data) % 64, 32)
+        self.assertNotIn("incomplete", gguf.describe(self.write(data)))
+        self.assertIn("incomplete", gguf.describe(self.write(data[:-1])))
+
+    def test_a_tensor_type_this_reader_does_not_know_counts_only_where_it_starts(self):
+        """Never call a file incomplete on a guess: an unknown type's size is not counted, only its offset."""
+        data = gguf_with_tensors([("a", [8], F32, 0), ("x", [1000], UNKNOWN_TYPE, 32)], 33)
+        self.assertNotIn("incomplete", gguf.describe(self.write(data)))
+        self.assertIn("incomplete", gguf.describe(self.write(data[:-2])))
+
+    def test_header_only_fixtures_are_complete(self):
+        for name in ("llama-shape.gguf", "gemma3-shape.gguf", "per-layer-shape.gguf"):
+            with self.subTest(name=name):
+                self.assertNotIn("incomplete", gguf.describe(FIX / name))
+
+
 class TestFiles(unittest.TestCase):
     def test_a_split_model_weighs_all_its_parts(self):
         with tempfile.TemporaryDirectory() as d:
@@ -210,6 +275,17 @@ class TestFiles(unittest.TestCase):
         good = gguf.describe(FIX / "llama-shape.gguf")
         self.assertNotIn("error", good)
         self.assertEqual(good["weights_bytes"], (FIX / "llama-shape.gguf").stat().st_size)
+
+    def test_command_line_says_when_a_file_is_cut_short(self):
+        with tempfile.TemporaryDirectory() as d:
+            whole = gguf_with_tensors([("a", [8], F32, 0)], 32)
+            cut = Path(d, "cut.gguf")
+            cut.write_bytes(whole[:-10])
+            out = io.StringIO()
+            with redirect_stdout(out):
+                rc = gguf.main([str(cut)])
+        self.assertEqual(rc, 1)
+        self.assertIn("incomplete", out.getvalue())
 
     def test_command_line(self):
         out = io.StringIO()

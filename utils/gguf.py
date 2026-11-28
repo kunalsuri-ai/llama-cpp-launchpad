@@ -39,6 +39,18 @@ CACHE_TYPES = {"f32": 4.0, "f16": 2.0, "bf16": 2.0, "f8_e4m3": 1.0, "q8_0": 34 /
                "q4_1": 20 / 32, "iq4_nl": 18 / 32, "q5_0": 22 / 32, "q5_1": 24 / 32}
 
 
+# ggml tensor types (ggml.h, enum ggml_type) -> (values per block, bytes per block), from ggml.c's type_traits.
+# Used to find where the last tensor ends, so a file cut short is caught. A type missing here is never guessed:
+# only its start (offset) counts, so an unknown type can make a short file look whole, never a whole file look short.
+GGML_BLOCKS = {0: (1, 4), 1: (1, 2), 2: (32, 18), 3: (32, 20), 6: (32, 22), 7: (32, 24), 8: (32, 34), 9: (32, 36),
+               10: (256, 84), 11: (256, 110), 12: (256, 144), 13: (256, 176), 14: (256, 210), 15: (256, 292),
+               16: (256, 66), 17: (256, 74), 18: (256, 98), 19: (256, 50), 20: (32, 18), 21: (256, 110),
+               22: (256, 82), 23: (256, 136), 24: (1, 1), 25: (1, 2), 26: (1, 4), 27: (1, 8), 28: (1, 8),
+               29: (256, 56), 30: (1, 2), 34: (256, 54), 35: (256, 66), 39: (32, 17)}
+DEFAULT_ALIGNMENT = 32               # docs/gguf.md: tensor data starts at a multiple of general.alignment (default 32)
+MAX_DIMS = 8                         # ggml tensors have at most 4; anything above this is a damaged table
+
+
 class GGUFError(ValueError):
     """Not a GGUF file, a version this reader does not know, or a header that ends too early."""
 
@@ -89,10 +101,25 @@ def _value(r: _Reader, vtype: int):
     raise GGUFError(f"unknown value type {vtype} in the header")
 
 
-def read_header(stream, limit: int = MAX_HEADER_BYTES, stop_at_tokenizer: bool = False) -> dict:
+def _tensor_end(r: _Reader) -> int:
+    """Read one tensor entry -> the offset (from the start of the tensor data) where its bytes end."""
+    r.string()                                               # name
+    n_dims = r.unpack("<I", 4)
+    if n_dims > MAX_DIMS:
+        raise GGUFError(f"a tensor with {n_dims} dimensions (the tensor table is damaged)")
+    count = 1
+    for _ in range(n_dims):
+        count *= r.unpack("<Q", 8)
+    ttype, offset = r.unpack("<I", 4), r.unpack("<Q", 8)
+    per_block, block_bytes = GGML_BLOCKS.get(ttype, (0, 0))
+    return offset + (count // per_block * block_bytes if per_block else 0)
+
+
+def read_header(stream, limit: int = MAX_HEADER_BYTES, stop_at_tokenizer: bool = False, tensors: bool = False) -> dict:
     """Read the metadata of a GGUF file from a binary stream -> {key: value}. Long arrays (the vocabulary) are
     read past and stored as None. stop_at_tokenizer: stop at the first "tokenizer." key once the model's shape is
-    known (converters write the shape first), so a network read does not fetch a whole vocabulary."""
+    known (converters write the shape first), so a network read does not fetch a whole vocabulary.
+    tensors: also read the tensor table, and store in "__need_bytes__" how long the whole file must be."""
     r = _Reader(stream, limit)
     try:
         magic = r.read(4)
@@ -103,22 +130,27 @@ def read_header(stream, limit: int = MAX_HEADER_BYTES, stop_at_tokenizer: bool =
     version = r.unpack("<I", 4)
     if version not in (2, 3):
         raise GGUFError(f"GGUF version {version} is not supported (2 and 3 are)")
-    r.unpack("<Q", 8)                                        # tensor count: not needed
+    n_tensors = r.unpack("<Q", 8)
     n_kv = r.unpack("<Q", 8)
     meta = {"__version__": version}
     for _ in range(n_kv):
         key = r.string()
         if stop_at_tokenizer and key.startswith("tokenizer.") and shape(meta):
             meta["__partial__"] = True
-            break
+            return meta
         meta[key] = _value(r, r.unpack("<I", 4))
+    if tensors:
+        end = max((_tensor_end(r) for _ in range(n_tensors)), default=0)
+        align = meta.get("general.alignment")
+        align = align if type(align) is int and align > 0 else DEFAULT_ALIGNMENT
+        meta["__need_bytes__"] = -(-r.pos // align) * align + end
     return meta
 
 
 def read_file(path) -> dict:
-    """The header of a .gguf file on disk (the first part, for a split model)."""
+    """The header of a .gguf file on disk (the first part, for a split model), with its tensor table."""
     with open(path, "rb") as f:
-        return read_header(f)
+        return read_header(f, tensors=True)
 
 
 # --- The model's shape and its memory ---------------------------------------------------------------------
@@ -233,7 +265,11 @@ def describe(path) -> dict:
     except (OSError, GGUFError) as e:
         return {"file": path.name, "error": str(e)}
     s = shape(meta)
-    out = {"file": path.name, "arch": meta.get("general.architecture") or "", "name": meta.get("general.name") or ""}
+    out = {"file": path.name, "arch": meta.get("general.architecture") or "", "name": meta.get("general.name") or "",
+           "need_bytes": meta["__need_bytes__"]}
+    have = path.stat().st_size
+    if have < out["need_bytes"]:
+        out["incomplete"] = {"have": have, "need": out["need_bytes"]}
     if not s:
         out["error"] = "the header does not describe a language model's layers"
         return out
@@ -251,6 +287,11 @@ def main(argv=None) -> int:
     p.add_argument("--cache-type-v", default="f16", choices=sorted(CACHE_TYPES))
     a = p.parse_args(argv)
     d = describe(a.file)
+    if d.get("incomplete"):
+        cut = d["incomplete"]
+        print(f"{d['file']}: incomplete, {cut['have'] // MIB} MB of {cut['need'] // MIB} MB. llama-server cannot "
+              "load it: download it again.")
+        return 1
     if d.get("error"):
         print(f"{d['file']}: {d['error']}")
         return 1

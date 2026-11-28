@@ -13,6 +13,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "utils"))
 import local_models as lm  # noqa: E402
+from test_gguf import F32, gguf_with_tensors  # noqa: E402
 
 
 class Base(unittest.TestCase):
@@ -62,6 +63,20 @@ class TestScan(Base):
         self.assertEqual(e["ggml-org--gemma-3-4b-it-GGUF--mmproj-model-f16.gguf"]["kind"], "projector")
         self.assertEqual(e["mmproj-other.gguf"]["kind"], "projector")
         self.assertEqual((e["qwen.gguf.part"]["kind"], e["qwen.gguf.part"]["size"]), ("partial", 42))
+
+    def test_a_model_file_cut_short_is_incomplete_with_the_size_it_needs(self):
+        """The bug: a 1.7 GB piece of a 25 GB model was listed as a model, with Compare and Serve all."""
+        whole = gguf_with_tensors([("a", [8], F32, 0), ("b", [8], F32, 32)], 64)
+        (self.dir / "cut.gguf").write_bytes(whole[:-5])
+        (self.dir / "whole.gguf").write_bytes(whole)
+        e = self.by_id()
+        self.assertEqual((e["cut.gguf"]["kind"], e["cut.gguf"]["need"]), ("incomplete", len(whole)))
+        self.assertEqual((e["whole.gguf"]["kind"], e["whole.gguf"]["need"]), ("model", 0))
+
+    def test_a_file_whose_header_cannot_be_read_is_still_listed_as_a_model(self):
+        """Only a header that proves the file is short marks it incomplete; the page shows header errors itself."""
+        self.put("odd.gguf", 10)
+        self.assertEqual(self.by_id()["odd.gguf"]["kind"], "model")
 
     def test_a_missing_folder_is_empty_not_an_error(self):
         self.assertEqual(lm.scan(self.tmp / "nope"), [])

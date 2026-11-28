@@ -1447,7 +1447,8 @@ function modelCard(m) {
   return h("div", { class: "card tool" },
     h("div", { class: "tool-head" }, h("b", { class: "wrap" }, m.id), h("span", { class: "fact" }, fmt(m.size))),
     m.repo ? h("p", {}, "From " + m.repo) : null,
-    KIND[m.kind] ? h("p", {}, KIND[m.kind]) : null,
+    m.kind === "incomplete" && m.need ? h("p", {}, "Incomplete file: " + fmt(m.size) + " of " + fmt(m.need) + ". It cannot load: delete it, or get the model again.")
+      : KIND[m.kind] ? h("p", {}, KIND[m.kind]) : null,
     shape ? h("p", {}, shape) : m.header_error && m.kind === "model" ? h("p", { class: "muted" }, "Could not read the model file: " + m.header_error) : null,
     modelsError[m.id] ? h("div", { class: "notice warn", role: "status" }, icon("alert"), h("div", { class: "notice-body" }, modelsError[m.id])) : null,
     del);

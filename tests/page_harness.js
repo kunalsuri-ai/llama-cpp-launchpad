@@ -773,7 +773,8 @@ const scenarios = {
     const posts = [];
     const list = { dir: "/p/models", total: 3e9, free: 50e9, models: [
       { id: "shape.gguf", kind: "model", size: 2.6e9, repo: "o/Shape-GGUF", files: ["shape.gguf"], arch: "llama", layers: 32, train_ctx: 131072, header_error: "" },
-      { id: "x.gguf.part", kind: "partial", size: 4e8, repo: "", files: ["x.gguf.part"], header_error: "" }] };
+      { id: "x.gguf.part", kind: "partial", size: 4e8, repo: "", files: ["x.gguf.part"], header_error: "" },
+      { id: "cut.gguf", kind: "incomplete", size: 1.68e9, need: 25.09e9, repo: "", files: ["cut.gguf"], header_error: "" }] };
     const after = { ...list, models: [list.models[1]], removed: ["shape.gguf"] };
     const p = makePage({ hash: "#models", routes: idle((path, opts) => {
       if (path === "/api/models") return list;
@@ -783,8 +784,12 @@ const scenarios = {
     await p.start();
     if (p.visible() !== "v-models") return "the /#models link did not open My models: " + p.visible();
     const t = p.text("models-list");
-    for (const want of ["shape.gguf", "o/Shape-GGUF", "2.4 GB", "llama", "32 layers", "Unfinished download"])
+    for (const want of ["shape.gguf", "o/Shape-GGUF", "2.4 GB", "llama", "32 layers", "Unfinished download",
+                        "Incomplete file: 1.6 GB of 23.4 GB", "cannot load"])
       if (!t.includes(want)) return `missing "${want}": ` + t;
+    if (t.includes("Split model")) return "a single file cut short is described as a split model: " + t;
+    if (!p.button("models-list", "Pick to compare") || p.button("models-list", "Pick to compare", 1))
+      return "only the whole model can be picked to compare";
     if (!p.text("models-sum").includes("46.6 GB free")) return "free space not shown: " + p.text("models-sum");
     p.button("models-list", "Delete").click(); await p.settle();
     if (posts.length) return "deleted on the first click";

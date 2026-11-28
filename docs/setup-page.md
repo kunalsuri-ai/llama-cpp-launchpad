@@ -123,6 +123,10 @@ model is downloaded and tested.
 
 What is in the models folder, with size, origin, architecture and free disk space.
 
+- A file that ends before its last tensor (an interrupted download copied in, a full disk) is shown as
+  *Incomplete file: 1.6 GB of 23.4 GB*, read from the tensor table in its header. It cannot be compared or served;
+  delete it or get the model again. `python utils/gguf.py FILE` says the same and exits with 1.
+
 - *Delete* asks first, then removes the model's files (only files inside the models folder).
 - *Compare*: pick two or three models; they answer the same prompts one after another (only one is in memory at a
   time), and the answers are shown side by side with llama-server's own speed figures. There is no quality score: a

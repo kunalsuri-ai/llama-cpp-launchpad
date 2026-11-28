@@ -26,6 +26,7 @@ import test_hf_discover as thd  # noqa: E402  (module import: its test classes a
 import test_model_setup as tms  # noqa: E402
 import ui_server  # noqa: E402
 from fakes import FakeProbe  # noqa: E402
+from test_gguf import F32, gguf_with_tensors  # noqa: E402
 
 REAL_DOWNLOAD = ms.download          # UiBase replaces it with a fake; the checksum test needs the real one
 
@@ -1117,6 +1118,15 @@ class TestModelsApi(UiBase):
         self.assertEqual(d["dir"], str(self.dir))
         self.assertGreater(d["free"], 0)
         self.assertEqual(d["total"], sum(m["size"] for m in d["models"]))
+
+    def test_a_model_file_cut_short_is_listed_as_incomplete_and_cannot_be_compared(self):
+        whole = gguf_with_tensors([("a", [8], F32, 0)], 32)
+        (self.dir / "cut.gguf").write_bytes(whole[:-1])
+        by = {m["id"]: m for m in self.get_json("/api/models")["models"]}
+        self.assertEqual((by["cut.gguf"]["kind"], by["cut.gguf"]["size"], by["cut.gguf"]["need"]),
+                         ("incomplete", len(whole) - 1, len(whole)))
+        status, body = self.post("/api/compare/start", {"ids": ["shape.gguf", "cut.gguf"]})
+        self.assertEqual(status, 400, body)
 
     def test_delete_removes_the_model_and_needs_the_token(self):
         self.assertEqual(self.post("/api/models/delete", {"id": "shape.gguf"}, token=False)[0], 403)
